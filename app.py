@@ -19,22 +19,18 @@ app = Flask(__name__)
 CORS(app)
 app.json.sort_keys = False
 
-# Fixed Guest Account Credentials Configuration
+# Registered Guest Account Credentials for JWT API Extraction
 GUEST_ACCOUNT_CONFIG = {
     "guest_account_info": {
-        "com.garena.msdk.guest_password": "53277EFFD18F0D980084D47EFC2C147A072F475CE0DDD2926B8EF870B3D3F205",
-        "com.garena.msdk.guest_uid": "8579740383"
+        "com.garena.msdk.guest_uid": "8581483001",
+        "com.garena.msdk.guest_password": "FR9LBMB6BNC75P627W1NR44L1YSCLUAZMKIAEGG4BEAN9M2F76SPPJFB66MZR1CV"
     }
 }
 
+JWT_API_URL = "https://ff-jwt-token-api-ob56.vercel.app/jwt"
 BD_IP = "103.109.214.211"
 AES_KEY = b"4>!?DMF*4U+:T$.4"
 AES_IV = b"tru1*eN!tIC.b}j~"
-
-GRANT_SERVERS = [
-    "https://ffmconnect.live.gop.garenanow.com/oauth/guest/token/grant",
-    "https://ffmconnect.ppmainecoonghj.com/oauth/guest/token/grant",
-]
 
 GEN_GgreBlob = bytes.fromhex(
     "4747524501010100620200001052aa0d669c6a368f08338060d2ee0690053af84a41edcd3558556ec10f24f4"
@@ -55,24 +51,17 @@ GEN_GgreBlob = bytes.fromhex(
     "0e43"
 )
 
-XOR_KEYSTREAM = bytes([
-    207, 207, 207, 205, 207, 206, 200, 207,
-    207, 207, 207, 207, 205, 207, 206, 200,
-    207, 207, 207, 207, 207, 205, 207, 206,
-    200, 207, 207, 207, 207, 207, 205, 207,
-])
-
 class SessionCrypto:
-    def __init__(self, key_b64: str, iv_b64: str):
-        self._key = base64.b64decode(key_b64)
-        self._iv = base64.b64decode(iv_b64)
+    def __init__(self, key_bytes: bytes, iv_bytes: bytes):
+        self._key = key_bytes
+        self._iv = iv_bytes
 
     def encrypt_block(self, raw: bytes) -> bytes:
         engine = AES.new(self._key, AES.MODE_CBC, self._iv)
         return engine.encrypt(pad(raw, AES.block_size))
 
     def decrypt_block(self, enc: bytes) -> Optional[bytes]:
-        if len(enc) < 16 or len(enc) % 16 != 0:
+        if len(enc) < AES.block_size or len(enc) % AES.block_size != 0:
             return None
         try:
             engine = AES.new(self._key, AES.MODE_CBC, self._iv)
@@ -223,8 +212,10 @@ def make_json_response(data: dict, status_code: int = 200) -> Response:
     return Response(body, status=status_code, mimetype="application/json; charset=utf-8")
 
 class VercelFFInfoService:
+    JWT_REGEX = re.compile(rb"eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+")
+
     def __init__(self):
-        self.crypto = SessionCrypto("ND4hP0RNRio0VSs6VCQuNA==", "dHJ1MSplTiF0SUMuYn1qfg==")
+        self.crypto = SessionCrypto(AES_KEY, AES_IV)
         self.client = httpx.Client(
             limits=httpx.Limits(max_keepalive_connections=25, max_connections=60),
             timeout=httpx.Timeout(15.0, connect=5.0),
@@ -292,7 +283,6 @@ class VercelFFInfoService:
         if unsealed:
             candidates.insert(0, unsealed)
 
-        jwt_regex = re.compile(rb"eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+")
         for chunk in candidates:
             for offset in range(0, min(len(chunk), 160) + 1):
                 parsed = BinaryFrame.read_fields(chunk[offset:])
@@ -303,68 +293,88 @@ class VercelFFInfoService:
                     uid = str(uid_value) if isinstance(uid_value, int) else ""
                     return uid, jwt_token
 
-            found = jwt_regex.search(chunk)
+            found = self.JWT_REGEX.search(chunk)
             if found:
                 jwt_token = found.group(0).decode("utf-8", errors="ignore")
                 return "", jwt_token
 
         raise RuntimeError(f"Unrecognized login payload ({len(raw)}B)")
 
-    def get_jwt_token(self) -> str:
-        now = time.time()
-        if self._cached_jwt and (now - self._cached_jwt_ts) < 1800:
-            return self._cached_jwt
+    def fetch_jwt_from_api(self, uid: str, password: str, region: str = "BD") -> str:
+        params = {"uid": uid, "pass": password, "region": region}
+        resp = self.client.get(JWT_API_URL, params=params, timeout=12.0)
+        if resp.status_code == 200:
+            data = resp.json()
+            if data.get("status") == "success" and data.get("jwt_token"):
+                return data["jwt_token"]
+        raise RuntimeError(f"JWT API returned {resp.status_code}: {resp.text[:100]}")
 
-        guest_info = GUEST_ACCOUNT_CONFIG["guest_account_info"]
-        uid = guest_info["com.garena.msdk.guest_uid"]
-        password = guest_info["com.garena.msdk.guest_password"]
+    def create_fresh_guest_jwt(self) -> Tuple[str, str, str]:
+        pwd = "".join(random.choices(string.ascii_letters + string.digits, k=64))
+        payload_obj = {"app_id": 100067, "client_type": 2, "password": pwd, "source": 2}
+        payload_str = json.dumps(payload_obj, separators=(",", ":"))
+        sig = hmac.new(b"2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3", payload_str.encode("utf-8"), hashlib.sha256).hexdigest()
 
-        body = (
-            f"uid={uid}&password={password}&response_type=token&client_type=2"
+        reg_headers = {
+            "User-Agent": "GarenaMSDK/4.0.44(SM-S918B ;Android 13;en;BD;app 2.127.1 2019118047;)",
+            "Authorization": f"Signature {sig}",
+            "Accept": "application/json",
+            "Content-Type": "application/json; charset=utf-8",
+            "Host": "100067.connect.garena.com",
+        }
+        r_reg = self.client.post("https://100067.connect.garena.com/api/v2/oauth/guest:register", content=payload_str, headers=reg_headers).json()
+        uid = str(r_reg["data"]["uid"])
+
+        grant_body = (
+            f"uid={uid}&password={pwd}&response_type=token&client_type=2"
             f"&client_secret=2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"
             f"&client_id=100067"
         )
-        headers = {
+        grant_headers = {
             "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
             "X-Forwarded-For": BD_IP,
             "X-Real-IP": BD_IP,
             "Content-Type": "application/x-www-form-urlencoded",
         }
+        r_grant = self.client.post("https://ffmconnect.ppmainecoonghj.com/oauth/guest/token/grant", data=grant_body, headers=grant_headers).json()
+        at, oid = str(r_grant["access_token"]), str(r_grant["open_id"])
 
-        at, oid = "", ""
-        for grant_url in GRANT_SERVERS:
-            try:
-                r_oauth = self.client.post(grant_url, data=body, headers=headers, timeout=10).json()
-                if "access_token" in r_oauth and "open_id" in r_oauth:
-                    at, oid = str(r_oauth["access_token"]), str(r_oauth["open_id"])
-                    break
-            except Exception:
-                pass
+        sfx = "".join(time.strftime("%M%S"))
+        nick = f"r4a_{sfx}"[:12]
 
-        if not at or not oid:
-            pwd = "".join(random.choices(string.ascii_uppercase + string.digits, k=64))
-            payload_obj = {"app_id": 100067, "client_type": 2, "password": pwd, "source": 2}
-            payload_str = json.dumps(payload_obj, separators=(",", ":"))
-            sig = hmac.new(b"2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3", payload_str.encode("utf-8"), hashlib.sha256).hexdigest()
+        ob_oid = oid.encode("utf-8")
+        xorkey = bytes([207, 207, 207, 205, 207, 206, 200, 207] * 4)
+        enc_oid = bytes([ob_oid[i] ^ xorkey[i % 32] for i in range(len(ob_oid))])
 
-            reg_headers = {
-                "User-Agent": "GarenaMSDK/4.0.44(SM-S918B ;Android 13;en;BD;app 2.127.1 2019118047;)",
-                "Authorization": f"Signature {sig}",
-                "Accept": "application/json",
-                "Content-Type": "application/json; charset=utf-8",
-                "Host": "100067.connect.garena.com",
-            }
-            r_reg = self.client.post("https://100067.connect.garena.com/api/v2/oauth/guest:register", content=payload_str, headers=reg_headers).json()
-            uid = str(r_reg["data"]["uid"])
-            password = pwd
+        fields = {
+            1: nick, 2: at, 3: oid, 5: 102000007, 6: 4, 7: 1, 13: 1,
+            14: enc_oid, 15: "bn", 16: 2, 20: "1.135.3", 21: 1, 22: GEN_GgreBlob
+        }
+        b_body = b""
+        for k, v in fields.items():
+            if isinstance(v, int):
+                b_body += encode_f_vint(k, v)
+            elif isinstance(v, bytes):
+                b_body += encode_f_bytes(k, v)
+            else:
+                b_body += encode_f_str(k, v)
 
-            body_fresh = (
-                f"uid={uid}&password={password}&response_type=token&client_type=2"
-                f"&client_secret=2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"
-                f"&client_id=100067"
-            )
-            r_oauth = self.client.post(GRANT_SERVERS[1], data=body_fresh, headers=headers).json()
-            at, oid = str(r_oauth["access_token"]), str(r_oauth["open_id"])
+        payload = self.crypto.encrypt_block(pad(bytes.fromhex(b_body.hex()), AES.block_size))
+        hdr_mr = {
+            "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+            "Accept": "*/*",
+            "Accept-Encoding": "deflate, gzip",
+            "Authorization": "Bearer",
+            "X-GA": "v1 1",
+            "X-GA-SV": str(int(time.time())),
+            "X-Forwarded-For": BD_IP,
+            "X-Real-IP": BD_IP,
+            "ReleaseVersion": "OB56",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "X-Unity-Version": "2018.4.12f1",
+            "Host": "loginbp.ppmainecoonghj.com"
+        }
+        self.client.post("https://loginbp.ppmainecoonghj.com/MajorRegister", headers=hdr_mr, content=payload)
 
         proto_raw = (
             BinaryFrame.write_str_field(7, "1.135.3")
@@ -377,30 +387,44 @@ class VercelFFInfoService:
             + BinaryFrame.write_str_field(99, "4")
         )
         enc_ml = self.crypto.encrypt_block(proto_raw)
-
-        ml_hdrs = {
-            "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
-            "Accept": "*/*",
-            "Accept-Encoding": "deflate, gzip",
-            "X-Ga-Sv": str(int(now)),
-            "Authorization": "Bearer",
-            "X-Ga": "v1 1",
-            "X-Forwarded-For": BD_IP,
-            "X-Real-IP": BD_IP,
-            "Releaseversion": "OB56",
-            "Content-Type": "application/x-www-form-urlencoded",
-            "X-Unity-Version": "2018.4.12f1",
-            "PlAy_VeR": "1.135.3",
-            "Ob_VeR": "OB56",
-            "Host": "loginbp.ppmainecoonghj.com",
-        }
+        ml_hdrs = dict(hdr_mr)
+        ml_hdrs["PlAy_VeR"] = "1.135.3"
+        ml_hdrs["Ob_VeR"] = "OB56"
 
         r_ml = self.client.post("https://loginbp.ppmainecoonghj.com/MajorLogin", content=enc_ml, headers=ml_hdrs)
         _, jwt_token = self._decode_login_packet(r_ml.content)
+        return uid, pwd, jwt_token
 
-        self._cached_jwt = jwt_token
-        self._cached_jwt_ts = now
-        return jwt_token
+    def get_jwt_token(self, force_refresh: bool = False) -> str:
+        now = time.time()
+        if not force_refresh and self._cached_jwt and (now - self._cached_jwt_ts) < 900:
+            return self._cached_jwt
+
+        guest_info = GUEST_ACCOUNT_CONFIG["guest_account_info"]
+        uid = guest_info["com.garena.msdk.guest_uid"]
+        password = guest_info["com.garena.msdk.guest_password"]
+
+        # 1. Primary: Fetch from external JWT API
+        try:
+            jwt = self.fetch_jwt_from_api(uid, password, region="BD")
+            if jwt:
+                self._cached_jwt = jwt
+                self._cached_jwt_ts = now
+                return jwt
+        except Exception:
+            pass
+
+        # 2. Fallback: Register a fresh guest account locally
+        try:
+            fresh_uid, fresh_pwd, jwt = self.create_fresh_guest_jwt()
+            if jwt:
+                GUEST_ACCOUNT_CONFIG["guest_account_info"]["com.garena.msdk.guest_uid"] = fresh_uid
+                GUEST_ACCOUNT_CONFIG["guest_account_info"]["com.garena.msdk.guest_password"] = fresh_pwd
+                self._cached_jwt = jwt
+                self._cached_jwt_ts = now
+                return jwt
+        except Exception as e:
+            raise RuntimeError(f"Failed to generate Free Fire JWT session: {e}")
 
     def lookup_player(self, target_uid: int) -> Dict[str, Any]:
         jwt_token = self.get_jwt_token()
@@ -423,19 +447,24 @@ class VercelFFInfoService:
         }
 
         r_brief = self.client.post("https://clientbp.ppmainecoonghj.com/GetPlayerBriefInfo", headers=hdrs, content=enc_lookup)
-        r_show = self.client.post("https://clientbp.ppmainecoonghj.com/GetPlayerPersonalShow", headers=hdrs, content=enc_lookup)
-        r_stats = self.client.post("https://clientbp.ppmainecoonghj.com/GetPlayerStats", headers=hdrs, content=enc_lookup)
 
-        if r_brief.status_code != 200 or not r_brief.content:
-            self._cached_jwt = ""
-            jwt_token = self.get_jwt_token()
+        if b"BR_ACCOUNT_NOT_FOUND" in r_brief.content or (r_brief.status_code == 400 and b"NOT_FOUND" in r_brief.content):
+            raise ValueError(f"Player UID {target_uid} not found or invalid on Free Fire OB56 server.")
+
+        if r_brief.status_code in (401, 403) or not r_brief.content:
+            # Token expired -> force refresh via JWT API
+            jwt_token = self.get_jwt_token(force_refresh=True)
             hdrs["Authorization"] = f"Bearer {jwt_token}"
             r_brief = self.client.post("https://clientbp.ppmainecoonghj.com/GetPlayerBriefInfo", headers=hdrs, content=enc_lookup)
-            r_show = self.client.post("https://clientbp.ppmainecoonghj.com/GetPlayerPersonalShow", headers=hdrs, content=enc_lookup)
-            r_stats = self.client.post("https://clientbp.ppmainecoonghj.com/GetPlayerStats", headers=hdrs, content=enc_lookup)
+
+        if b"BR_ACCOUNT_NOT_FOUND" in r_brief.content or (r_brief.status_code == 400 and b"NOT_FOUND" in r_brief.content):
+            raise ValueError(f"Player UID {target_uid} not found or invalid on Free Fire OB56 server.")
 
         if r_brief.status_code != 200 or not r_brief.content:
             raise ValueError(f"Player UID {target_uid} not found or invalid on Free Fire OB56 server.")
+
+        r_show = self.client.post("https://clientbp.ppmainecoonghj.com/GetPlayerPersonalShow", headers=hdrs, content=enc_lookup)
+        r_stats = self.client.post("https://clientbp.ppmainecoonghj.com/GetPlayerStats", headers=hdrs, content=enc_lookup)
 
         parsed_brief = self._parse_proto_deep(r_brief.content)
         parsed_show = self._parse_proto_deep(r_show.content) if r_show.status_code == 200 else {}
@@ -449,6 +478,9 @@ class VercelFFInfoService:
         show_8 = parsed_show.get(8, {}) if isinstance(parsed_show.get(8), dict) else {}
         show_9 = parsed_show.get(9, {}) if isinstance(parsed_show.get(9), dict) else {}
 
+        if not info_1 and not show_1:
+            raise ValueError(f"Player UID {target_uid} not found or has no profile data.")
+
         # 1. Identity & Profile
         nickname = info_1.get(3, "") or show_1.get(3, "") or "Unknown"
         region = info_1.get(5, "") or show_1.get(5, "BD")
@@ -456,14 +488,14 @@ class VercelFFInfoService:
         prime_level = info_1.get(52, 1) or show_1.get(52, 1)
         exp = info_1.get(7, 0) or show_1.get(7, 0)
         likes = info_1.get(15, 0) or show_1.get(15, 0)
-        bio = show_9.get(9, "") or info_2.get(9, "")
+        bio = show_9.get(9, "") or show_1.get(9, "") or info_2.get(9, "")
         
         created_ts = info_1.get(44, 0) or show_1.get(44, 0)
         last_active_ts = info_1.get(24, 0) or show_1.get(24, 0)
 
         # 2. Account
-        raw_honor = info_1.get(67, 100) or show_1.get(67, 100)
-        honor_score = raw_honor if isinstance(raw_honor, int) and 0 <= raw_honor <= 100 else 100
+        show_11 = parsed_show.get(11, {}) if isinstance(parsed_show.get(11), dict) else {}
+        honor_score = show_11.get(1, 100) or info_1.get(67, 100)
         credit_state = "REWARD_STATE_UNCLAIMED" if honor_score >= 100 else "NORMAL"
         pin_title_id = info_1.get(48, 0) or show_1.get(48, 0)
         gender_code = show_9.get(4, 2)
@@ -505,11 +537,11 @@ class VercelFFInfoService:
             skills_list.append(char_id)
         skills_raw = show_2.get(5, [])
         if isinstance(skills_raw, list):
-            for idx, sk in enumerate(skills_raw, start=1):
+            for sk in skills_raw:
                 if isinstance(sk, dict) and sk.get(2):
-                    skills_list.extend([idx, sk.get(2)])
+                    skills_list.append(sk.get(2))
         elif isinstance(skills_raw, dict) and skills_raw.get(2):
-            skills_list.extend([1, skills_raw.get(2)])
+            skills_list.append(skills_raw.get(2))
 
         all_equipped_item_ids = []
         for src in [info_1, show_1]:
